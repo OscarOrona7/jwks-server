@@ -37,7 +37,10 @@ type storedKey struct {
 	private *rsa.PrivateKey
 	exp     int64
 }
-type Server struct{ db *sql.DB }
+type Server struct {
+	db      *sql.DB
+	limiter requestLimiter
+}
 
 func openDatabase(path string) (*sql.DB, error) {
 	db, err := sql.Open("sqlite3", path)
@@ -46,6 +49,10 @@ func openDatabase(path string) (*sql.DB, error) {
 	}
 	db.SetMaxOpenConns(1)
 	if _, err = db.Exec(`CREATE TABLE IF NOT EXISTS keys(kid INTEGER PRIMARY KEY AUTOINCREMENT, key BLOB NOT NULL, exp INTEGER NOT NULL)`); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := initSecurity(db); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -58,7 +65,11 @@ func saveKey(db *sql.DB, expiry int64) (int64, error) {
 		return 0, err
 	}
 	encoded := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(private)})
-	result, err := db.Exec(`INSERT INTO keys(key,exp) VALUES(?,?)`, encoded, expiry)
+	encrypted, err := encryptKey(encoded)
+	if err != nil {
+		return 0, err
+	}
+	result, err := db.Exec(`INSERT INTO keys(key,exp) VALUES(?,?)`, encrypted, expiry)
 	if err != nil {
 		return 0, err
 	}
@@ -101,7 +112,11 @@ func newServerAt(path string) (*Server, error) {
 func newServer() (*Server, error) { return newServerAt(databaseFile) }
 
 func decodeKey(kid int64, data []byte, exp int64) (storedKey, error) {
-	block, _ := pem.Decode(data)
+	plain, err := decryptKey(data)
+	if err != nil {
+		return storedKey{}, err
+	}
+	block, _ := pem.Decode(plain)
 	if block == nil {
 		return storedKey{}, errors.New("invalid PEM")
 	}
@@ -173,13 +188,22 @@ func (s *Server) authHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", 405)
 		return
 	}
+	if !s.limiter.allow() {
+		http.Error(w, "too many requests", 429)
+		return
+	}
+	username, uid, err := s.authUser(r)
+	if err != nil {
+		http.Error(w, "invalid credentials", 401)
+		return
+	}
 	_, expired := r.URL.Query()["expired"]
 	key, err := s.selectKey(expired)
 	if err != nil {
 		http.Error(w, "no usable signing key", 500)
 		return
 	}
-	claims := jwt.MapClaims{"sub": "userABC", "iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix()}
+	claims := jwt.MapClaims{"sub": username, "iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix()}
 	if expired {
 		claims["exp"] = time.Now().Add(-time.Hour).Unix()
 	}
@@ -190,6 +214,10 @@ func (s *Server) authHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "could not sign token", 500)
 		return
 	}
+	if err := s.logAuth(r, uid); err != nil {
+		http.Error(w, "logging failed", 500)
+		return
+	}
 	w.Header().Set("Content-Type", "application/jwt")
 	_, _ = w.Write([]byte(signed))
 }
@@ -197,6 +225,7 @@ func createRouter(s *Server) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/.well-known/jwks.json", s.jwksHandler)
 	mux.HandleFunc("/auth", s.authHandler)
+	mux.HandleFunc("/register", s.registerHandler)
 	return mux
 }
 func run() (*http.ServeMux, error) {

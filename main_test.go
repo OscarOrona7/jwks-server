@@ -16,6 +16,7 @@ import (
 
 func setup(t *testing.T) (*Server, string) {
 	t.Helper()
+	t.Setenv("NOT_MY_KEY", "test-only-key-not-for-production")
 	path := filepath.Join(t.TempDir(), "keys.db")
 	s, err := newServerAt(path)
 	if err != nil {
@@ -149,7 +150,8 @@ func TestOpenDatabase(t *testing.T) {
 }
 
 func TestNewServerAndRun(t *testing.T) {
-	s, err := newServer()
+	t.Setenv("NOT_MY_KEY", "test-only-key-not-for-production")
+	s, err := newServerAt(filepath.Join(t.TempDir(), "keys.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
